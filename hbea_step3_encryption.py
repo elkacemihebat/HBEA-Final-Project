@@ -1,9 +1,9 @@
 """
-HBEA - Step 3: Encryption
+HBEA - Step 3: Encryption + Decryption
 Author: Hebat
 Course: MADR-CS281
 
-Encrypts a 256-bit plaintext using a 256-bit master key.
+Encrypts and decrypts a 256-bit plaintext using a 256-bit master key.
 
 The plaintext and key are each split into 8 segments, paired into 4 pairs,
 and each pair goes through 16 Feistel rounds using the round function:
@@ -21,7 +21,21 @@ Each Feistel round:
 
 After 16 rounds, IP-inverse is applied to get the ciphertext block.
 Decryption runs the exact same structure but with the round keys reversed.
+
+ASSUMPTIONS (documented here because the project spec leaves some details open):
+  A1: The 8 message segments are paired consecutively: (Seg1,Seg2), (Seg3,Seg4),
+      (Seg5,Seg6), (Seg7,Seg8). Each 64-bit pair gets its own IP application.
+      This matches Figure 2 and Figure 3 in the project spec.
+  A2: The key schedule uses the standard DES approach: PC-1 (64->56 bits),
+      left rotations per SHIFT_SCHEDULE, PC-2 (56->48 bits). This is the most
+      direct reading of Figure 1 since the spec references DES tables throughout.
+  A3: All four Feistel pairs use the same set of 16 round keys, derived from
+      their corresponding key pair. Key pair i uses key segments (2i-1, 2i).
+  A4: 16 Feistel rounds per pair, with a final swap before IP-inverse, following
+      the standard DES Feistel structure shown in Appendix II.
 """
+
+import os
 
 E_TABLE = [
     32,  1,  2,  3,  4,  5,
@@ -123,6 +137,8 @@ S_BOXES = [
 ]
 
 
+# ── helpers ──────────────────────────────────────────────────────
+
 def hex_to_bits(hex_str):
     bits = []
     for ch in hex_str:
@@ -145,6 +161,12 @@ def xor(a, b):
 def rotate_left(bits, n):
     return bits[n:] + bits[:n]
 
+def bits_changed(hex_a, hex_b):
+    # count how many bits differ between two hex strings of the same length
+    return bin(int(hex_a, 16) ^ int(hex_b, 16)).count("1")
+
+
+# ── key schedule ─────────────────────────────────────────────────
 
 def make_round_keys(seg_a, seg_b):
     # combine two 32-bit key segments, run through DES key schedule
@@ -160,6 +182,8 @@ def make_round_keys(seg_a, seg_b):
     return keys
 
 
+# ── round function with full trace ───────────────────────────────
+
 def apply_sboxes(bits_48):
     # split 48 bits into 8 groups of 6, run each through its S-box
     # row = first and last bit of the group, col = middle 4 bits
@@ -172,26 +196,52 @@ def apply_sboxes(bits_48):
         output.extend([int(b) for b in bin(S_BOXES[i][row][col])[2:].zfill(4)])
     return output
 
-
-def F(R, K):
-    # the round function: expand R, XOR with key, S-boxes, permute
+def F_with_trace(R, K):
+    # round function that returns both the result and all intermediate values
     expanded    = permute(R, E_TABLE)    # 32 -> 48
     xored       = xor(expanded, K)       # mix in the round key
     substituted = apply_sboxes(xored)    # 48 -> 32 via S-boxes
-    return permute(substituted, P_TABLE) # shuffle the bits
+    result      = permute(substituted, P_TABLE)
+    return result, {
+        "expanded": bits_to_hex(expanded),
+        "xor":      bits_to_hex(xored),
+        "sbox_out": bits_to_hex(substituted),
+        "p_out":    bits_to_hex(result),
+    }
+
+def F(R, K):
+    result, _ = F_with_trace(R, K)
+    return result
 
 
-def feistel_rounds(L, R, keys, reverse=False):
-    # run 16 Feistel rounds
-    # reverse=False -> encryption (keys go forward)
-    # reverse=True  -> decryption (keys go backward)
+# ── Feistel engine ───────────────────────────────────────────────
+
+def feistel_rounds_traced(L, R, keys, reverse=False):
+    # run 16 Feistel rounds and record every intermediate value
     key_order = list(reversed(keys)) if reverse else keys
-    for K in key_order:
-        L, R = R, xor(L, F(R, K))
-    return R, L  # final swap after round 16
+    rounds = []
+    for i, K in enumerate(key_order, start=1):
+        f_result, f_trace = F_with_trace(R, K)
+        new_R = xor(L, f_result)
+        rounds.append({
+            "round":    i,
+            "L_in":     bits_to_hex(L),
+            "R_in":     bits_to_hex(R),
+            "key":      bits_to_hex(K),
+            "E_out":    f_trace["expanded"],
+            "xor_out":  f_trace["xor"],
+            "sbox_out": f_trace["sbox_out"],
+            "P_out":    f_trace["p_out"],
+            "L_out":    bits_to_hex(R),
+            "R_out":    bits_to_hex(new_R),
+        })
+        L, R = R, new_R
+    return R, L, rounds  # final swap after round 16
 
 
-def process(text_hex, key_hex, decrypt=False):
+# ── main encrypt/decrypt ─────────────────────────────────────────
+
+def process(text_hex, key_hex, decrypt=False, verbose=False):
     # validate inputs
     if len(text_hex) != 64:
         raise ValueError(f"input must be 64 hex chars (256 bits), got {len(text_hex)}")
@@ -203,63 +253,212 @@ def process(text_hex, key_hex, decrypt=False):
     text_hex = text_hex.lower()
     key_hex  = key_hex.lower()
     output   = ""
+    trace    = []   # collects all intermediate values across all 4 pairs
 
     for pair in range(4):
         a, b = pair*2, pair*2+1
 
-        # apply IP to the message pair -> split into L and R
-        msg_bits = hex_to_bits(text_hex[a*8:a*8+8] + text_hex[b*8:b*8+8])
-        after_ip = permute(msg_bits, IP)
-        L, R     = after_ip[:32], after_ip[32:]
+        # apply IP to the message pair
+        seg_a_msg = text_hex[a*8 : a*8+8]
+        seg_b_msg = text_hex[b*8 : b*8+8]
+        msg_bits  = hex_to_bits(seg_a_msg + seg_b_msg)
+        after_ip  = permute(msg_bits, IP)
+        L, R      = after_ip[:32], after_ip[32:]
 
-        # generate 16 round keys from the key pair
-        rkeys = make_round_keys(key_hex[a*8:a*8+8], key_hex[b*8:b*8+8])
+        # generate 16 round keys from the corresponding key pair
+        seg_a_key = key_hex[a*8 : a*8+8]
+        seg_b_key = key_hex[b*8 : b*8+8]
+        rkeys     = make_round_keys(seg_a_key, seg_b_key)
 
-        # run Feistel rounds, apply IP-inverse to get the output block
-        L, R    = feistel_rounds(L, R, rkeys, reverse=decrypt)
-        output += bits_to_hex(permute(L + R, IP_INV))
+        # run Feistel rounds with full trace
+        L, R, rounds = feistel_rounds_traced(L, R, rkeys, reverse=decrypt)
 
-    return output
+        # apply IP-inverse to get the output block
+        block_out = bits_to_hex(permute(L + R, IP_INV))
+        output   += block_out
+
+        trace.append({
+            "pair":       pair + 1,
+            "seg_a_msg":  seg_a_msg,
+            "seg_b_msg":  seg_b_msg,
+            "seg_a_key":  seg_a_key,
+            "seg_b_key":  seg_b_key,
+            "ip_input":   seg_a_msg + seg_b_msg,
+            "ip_output":  bits_to_hex(after_ip),
+            "L0":         bits_to_hex(after_ip[:32]),
+            "R0":         bits_to_hex(after_ip[32:]),
+            "round_keys": [bits_to_hex(k) for k in rkeys],
+            "rounds":     rounds,
+            "output":     block_out,
+        })
+
+        if verbose:
+            print(f"\n  Pair {pair+1}  (msg segs {a+1}&{b+1}, key segs {a+1}&{b+1})")
+            print(f"    IP input  : {seg_a_msg}{seg_b_msg}")
+            print(f"    IP output : {bits_to_hex(after_ip)}")
+            print(f"    L0={bits_to_hex(after_ip[:32])}  R0={bits_to_hex(after_ip[32:])}")
+            print(f"    Round key 1  : {bits_to_hex(rkeys[0])}")
+            print(f"    Round key 16 : {bits_to_hex(rkeys[15])}")
+            r1 = rounds[0]
+            print(f"    Round 1:")
+            print(f"      L_in={r1['L_in']}  R_in={r1['R_in']}")
+            print(f"      E(R)={r1['E_out']}  XOR={r1['xor_out']}")
+            print(f"      S   ={r1['sbox_out']}  P={r1['P_out']}")
+            print(f"      L_out={r1['L_out']}  R_out={r1['R_out']}")
+            print(f"    Output block : {block_out}")
+
+    return output, trace
 
 
-def encrypt(plaintext, key):
-    return process(plaintext, key, decrypt=False)
+def encrypt(plaintext, key, verbose=False):
+    result, trace = process(plaintext, key, decrypt=False, verbose=verbose)
+    return result, trace
 
-def decrypt(ciphertext, key):
-    return process(ciphertext, key, decrypt=True)
+def decrypt(ciphertext, key, verbose=False):
+    result, trace = process(ciphertext, key, decrypt=True, verbose=verbose)
+    return result, trace
 
+
+# ── test report writer ───────────────────────────────────────────
+
+def write_report(results, path="results/test_report.txt"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    lines = ["HBEA Functional Test Report", "=" * 70]
+
+    for r in results:
+        lines += [
+            "",
+            "=" * 70,
+            f"{r['id']}",
+            "=" * 70,
+            f"Master key : {r['key']}",
+            f"Plaintext  : {r['plaintext']}",
+            f"Ciphertext : {r['ciphertext']}",
+            f"Decrypted  : {r['decrypted']}",
+            f"Encryption : {r['enc_status']}",
+            f"Decryption : {r['dec_status']}",
+        ]
+        for p in r["enc_trace"]:
+            lines += [
+                "",
+                f"  -- Pair {p['pair']} (msg segs {p['seg_a_msg']} + {p['seg_b_msg']}) --",
+                f"  IP input  : {p['ip_input']}",
+                f"  IP output : {p['ip_output']}",
+                f"  L0={p['L0']}  R0={p['R0']}",
+                f"  Round key 1  : {p['round_keys'][0]}",
+                f"  Round key 16 : {p['round_keys'][15]}",
+                f"  Round 1 intermediate values:",
+            ]
+            r1 = p["rounds"][0]
+            lines += [
+                f"    L_in={r1['L_in']}  R_in={r1['R_in']}  K={r1['key']}",
+                f"    E(R)={r1['E_out']}",
+                f"    XOR ={r1['xor_out']}",
+                f"    S   ={r1['sbox_out']}",
+                f"    P   ={r1['P_out']}",
+                f"    L_out={r1['L_out']}  R_out={r1['R_out']}",
+            ]
+
+    # bit change comparison
+    ciphertexts = {r["id"]: r["ciphertext"] for r in results if r["ciphertext"]}
+    lines += ["", "=" * 70, "Single-bit change comparisons (out of 256 ciphertext bits)"]
+    if "TC-03" in ciphertexts and "TC-04" in ciphertexts:
+        n = bits_changed(ciphertexts["TC-03"], ciphertexts["TC-04"])
+        lines.append(f"  TC-03 vs TC-04 (one-bit plaintext change, same key) : {n} bits changed")
+    if "TC-03" in ciphertexts and "TC-05" in ciphertexts:
+        n = bits_changed(ciphertexts["TC-03"], ciphertexts["TC-05"])
+        lines.append(f"  TC-03 vs TC-05 (one-bit key change, same plaintext) : {n} bits changed")
+
+    all_pass = all(r["enc_status"] == "PASS" and r["dec_status"] == "PASS" for r in results)
+    lines += ["", f"OVERALL: {'PASS' if all_pass else 'FAIL'}"]
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"\nFull report saved to: {path}")
+
+
+# ── run all tests ────────────────────────────────────────────────
 
 if __name__ == "__main__":
 
     tests = [
-        ("TC-01  all zeros",              "00"*32, "00"*32),
-        ("TC-02  all ones",               "ff"*32, "ff"*32),
-        ("TC-03  incremental",
+        ("TC-01", "00"*32, "00"*32),
+        ("TC-02", "ff"*32, "ff"*32),
+        ("TC-03",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
-        ("TC-04  one-bit plaintext change",
+        ("TC-04",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1e"),
-        ("TC-05  one-bit key change",
+        ("TC-05",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1e",
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"),
     ]
 
     print("HBEA - Step 3 & 4: Encryption + Decryption Test")
+    print("=" * 70)
 
-    for name, key, pt in tests:
-        ct        = encrypt(pt, key)
-        recovered = decrypt(ct, key)
-        status    = "PASS" if recovered == pt.lower() else "FAIL"
-        print(f"\n{name}")
-        print(f"  Plaintext  : {pt}")
-        print(f"  Ciphertext : {ct}")
-        print(f"  Recovered  : {recovered}")
-        print(f"  Result     : {status}")
+    results = []
+    for tc_id, key, pt in tests:
+        print(f"\n{tc_id}  key={key[:8]}...  plaintext={pt[:8]}...")
 
-    print("\n--- invalid input tests ---")
-    for bad in ["tooshort", "ZZ"*32]:
         try:
-            encrypt(bad, "00"*32)
+            ct, enc_trace = encrypt(pt, key, verbose=True)
+            enc_status = "PASS"
+        except Exception as e:
+            print(f"  ENCRYPTION FAILED: {e}")
+            results.append({"id": tc_id, "key": key, "plaintext": pt,
+                            "ciphertext": None, "decrypted": None,
+                            "enc_status": "FAIL", "dec_status": "NOT RUN",
+                            "enc_trace": []})
+            continue
+
+        try:
+            recovered, _ = decrypt(ct, key)
+            dec_status = "PASS" if recovered == pt.lower() else "FAIL"
+        except Exception as e:
+            print(f"  DECRYPTION FAILED: {e}")
+            dec_status = "FAIL"
+            recovered  = None
+
+        print(f"\n  Ciphertext : {ct}")
+        print(f"  Recovered  : {recovered}")
+        print(f"  Encryption : {enc_status}   Decryption : {dec_status}")
+
+        results.append({"id": tc_id, "key": key, "plaintext": pt,
+                        "ciphertext": ct, "decrypted": recovered,
+                        "enc_status": enc_status, "dec_status": dec_status,
+                        "enc_trace": enc_trace})
+
+    # bit change comparisons
+    print("\n" + "=" * 70)
+    print("Single-bit change comparisons (out of 256 ciphertext bits):")
+    cts = {r["id"]: r["ciphertext"] for r in results if r["ciphertext"]}
+    if "TC-03" in cts and "TC-04" in cts:
+        print(f"  TC-03 vs TC-04 (one-bit plaintext change): {bits_changed(cts['TC-03'], cts['TC-04'])} bits changed")
+    if "TC-03" in cts and "TC-05" in cts:
+        print(f"  TC-03 vs TC-05 (one-bit key change):       {bits_changed(cts['TC-03'], cts['TC-05'])} bits changed")
+
+    # invalid input tests
+    print("\n" + "=" * 70)
+    print("Invalid input tests:")
+    for desc, bad_pt, bad_key in [
+        ("plaintext too short",    "abcd",    "00"*32),
+        ("plaintext too long",     "00"*33,   "00"*32),
+        ("non-hex plaintext",      "g"+"0"*63,"00"*32),
+        ("key too short",          "00"*32,   "abcd"),
+        ("non-hex key",            "00"*32,   "z"*64),
+    ]:
+        try:
+            encrypt(bad_pt, bad_key)
+            print(f"  FAIL  {desc}: input was accepted (should have been rejected)")
         except ValueError as e:
-            print(f"  caught: {e}")
+            print(f"  PASS  {desc}: {e}")
+
+    # overall result
+    all_pass = all(r["enc_status"] == "PASS" and r["dec_status"] == "PASS" for r in results)
+    print("\n" + "=" * 70)
+    print(f"OVERALL: {'PASS' if all_pass else 'FAIL'}")
+
+    # write full report to file
+    write_report(results)
